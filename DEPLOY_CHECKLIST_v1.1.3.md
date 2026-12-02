@@ -31,7 +31,7 @@
 2. **备份数据库**（可选但建议）
    ```powershell
    $ts = Get-Date -Format "yyyyMMdd_HHmmss"
-   & "C:\Program Files\MySQL\MySQL Server 8.0\bin\mysqldump.exe" -u ls -pls1213456 device_inventory_system > "C:\luosen\backup_device_inventory_$ts.sql"
+   & "C:\Program Files\MySQL\MySQL Server 8.0\bin\mysqldump.exe" -u effic -pYOUR_DB_PASSWORD device_inventory_system > "C:\effic\backup_device_inventory_$ts.sql"
    ```
    （mysqldump 路径按服务器实际 MySQL 安装位置调整；也可在系统内使用「系统设置 → 数据备份」下载备份文件）
 3. **安装导出组件 reportlab**（本次 PDF 导出依赖，若已安装可跳过）

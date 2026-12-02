@@ -140,7 +140,6 @@
 | `outbound_records` | 出库流水 |
 | `inventory` | 当前实时库存 |
 | `stock_alerts` | 库存告警规则 |
-| `operators` | 操作员 |
 | `users` | 系统账号 |
 | `permissions` | 权限项 |
 | `user_permissions` | 用户-权限关联 |

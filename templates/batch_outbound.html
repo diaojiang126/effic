@@ -135,12 +135,63 @@
         </form>
     </div>
 </div>
+
+<div class="modal fade" id="batchOutboundPreviewModal" tabindex="-1" aria-labelledby="batchOutboundPreviewTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header bg-danger text-white">
+                <h5 class="modal-title" id="batchOutboundPreviewTitle">
+                    <i class="fas fa-list-check"></i> 本次出库内容预览
+                </h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <div class="row mb-3">
+                    <div class="col-md-6 mb-2"><strong>出库编号：</strong><span id="previewOutboundId">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>出库用途：</strong><span id="previewOutboundPurpose">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>仓库位置：</strong><span id="previewOutboundWarehouse">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>店号店名：</strong><span id="previewOutboundStore">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>开始使用日期：</strong><span id="previewOutboundStartUseDate">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>出库时间：</strong><span id="previewOutboundDate">-</span></div>
+                    <div class="col-md-12 mb-2"><strong>备注：</strong><span id="previewOutboundNotes">-</span></div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered mb-0">
+                        <thead class="table-light">
+                            <tr>
+                                <th style="width: 60px;">序号</th>
+                                <th>设备型号</th>
+                                <th style="width: 120px;">出库数量</th>
+                            </tr>
+                        </thead>
+                        <tbody id="previewOutboundItems"></tbody>
+                        <tfoot>
+                            <tr>
+                                <th colspan="2" class="text-end">合计</th>
+                                <th id="previewOutboundTotal">0</th>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">
+                    <i class="fas fa-times"></i> 取消并返回修改
+                </button>
+                <button type="button" class="btn btn-danger" id="confirmBatchOutboundBtn">
+                    <i class="fas fa-check"></i> 确认提交
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
 <script>
 var warehouseLocations = [];
 var stores = [];
+var pendingOutboundData = null;
 
 function generateOutboundId() {
     const now = new Date();
@@ -298,6 +349,115 @@ function getSelectedDevices() {
     return selectedDevices;
 }
 
+function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function getModelDisplayName(modelId) {
+    const label = document.querySelector('label[for="device-' + modelId + '"]');
+    if (!label) {
+        return '设备ID: ' + modelId;
+    }
+    const clone = label.cloneNode(true);
+    clone.querySelectorAll('small').forEach(el => el.remove());
+    const text = clone.textContent.replace(/\s+/g, ' ').trim();
+    clone.remove();
+    return text;
+}
+
+function getModelDescription(modelId) {
+    const label = document.querySelector('label[for="device-' + modelId + '"]');
+    const small = label ? label.querySelector('small') : null;
+    return small ? small.textContent.replace(/\s+/g, ' ').trim() : '';
+}
+
+function showOutboundPreview(formData, batchItems) {
+    const purposeSelect = document.getElementById('batchPurposeSelect');
+    const purposeName = purposeSelect.selectedIndex >= 0 ? purposeSelect.options[purposeSelect.selectedIndex].textContent.trim() : '';
+    const warehouse = warehouseLocations.find(loc => String(loc.id) === String(formData.warehouse_location_id));
+    const store = stores.find(s => String(s.id) === String(formData.store_id));
+
+    document.getElementById('previewOutboundId').textContent = formData.outbound_id || '-';
+    document.getElementById('previewOutboundPurpose').textContent = purposeName || '-';
+    document.getElementById('previewOutboundWarehouse').textContent = warehouse ? warehouse.location_name : '未选择';
+    document.getElementById('previewOutboundStore').textContent = store ? (store.store_code + ' - ' + store.store_name) : '未选择';
+    document.getElementById('previewOutboundStartUseDate').textContent = formData.start_use_date || '未选择';
+    document.getElementById('previewOutboundDate').textContent = (formData.outbound_date || '').replace('T', ' ') || '-';
+    document.getElementById('previewOutboundNotes').textContent = formData.notes || '无';
+
+    const tbody = document.getElementById('previewOutboundItems');
+    tbody.innerHTML = '';
+    let total = 0;
+    batchItems.forEach((item, index) => {
+        total += item.quantity;
+        const row = document.createElement('tr');
+        const description = getModelDescription(item.model_id);
+        row.innerHTML = `
+            <td>${index + 1}</td>
+            <td>${escapeHtml(getModelDisplayName(item.model_id))}${description ? '<br><small class="text-muted">' + escapeHtml(description) + '</small>' : ''}</td>
+            <td><span class="badge bg-danger">${item.quantity}</span></td>
+        `;
+        tbody.appendChild(row);
+    });
+    document.getElementById('previewOutboundTotal').textContent = total;
+
+    pendingOutboundData = { formData: formData, items: batchItems };
+    const modalEl = document.getElementById('batchOutboundPreviewModal');
+    let modal = bootstrap.Modal.getInstance(modalEl);
+    if (!modal) {
+        modal = new bootstrap.Modal(modalEl);
+    }
+    modal.show();
+}
+
+function submitBatchOutbound(formData, batchItems) {
+    fetch('/api/outbound/batch', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(formData)
+    })
+    .then(response => response.json())
+    .then(data => {
+        if (data.success) {
+            showAlert('批量出库成功，共处理' + batchItems.length + '种设备', 'success');
+            document.getElementById('batchOutboundForm').reset();
+            document.querySelectorAll('.quantity-input').forEach(input => {
+                input.disabled = true;
+            });
+            document.getElementById('batchOutboundId').value = generateOutboundId();
+            refreshBatchOutbound();
+        } else {
+            showAlert('批量出库失败: ' + data.message, 'danger');
+        }
+    })
+    .catch(error => {
+        console.error('Error:', error);
+        showAlert('批量出库失败', 'danger');
+    });
+}
+
+document.getElementById('confirmBatchOutboundBtn').addEventListener('click', function() {
+    if (!pendingOutboundData) {
+        return;
+    }
+    const data = pendingOutboundData;
+    pendingOutboundData = null;
+
+    const modalEl = document.getElementById('batchOutboundPreviewModal');
+    const modal = bootstrap.Modal.getInstance(modalEl);
+    if (modal) {
+        modal.hide();
+    }
+    submitBatchOutbound(data.formData, data.items);
+});
+
 document.getElementById('batchOutboundForm').addEventListener('submit', function(e) {
     e.preventDefault();
     
@@ -327,31 +487,7 @@ document.getElementById('batchOutboundForm').addEventListener('submit', function
         start_use_date: startUseDate || null
     };
     
-    fetch('/api/outbound/batch', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(formData)
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            showAlert('批量出库成功，共处理' + batchItems.length + '种设备', 'success');
-            document.getElementById('batchOutboundForm').reset();
-            document.querySelectorAll('.quantity-input').forEach(input => {
-                input.disabled = true;
-            });
-            document.getElementById('batchOutboundId').value = generateOutboundId();
-            refreshBatchOutbound();
-        } else {
-            showAlert('批量出库失败: ' + data.message, 'danger');
-        }
-    })
-    .catch(error => {
-        console.error('Error:', error);
-        showAlert('批量出库失败', 'danger');
-    });
+    showOutboundPreview(formData, batchItems);
 });
 
 document.addEventListener('DOMContentLoaded', function() {

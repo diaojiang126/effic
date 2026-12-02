@@ -126,6 +126,12 @@
                         <label for="editAvailableQuantity" class="form-label">可用数量 *</label>
                         <input type="number" class="form-control" id="editAvailableQuantity" name="available_quantity" min="0" required>
                     </div>
+                    <div class="mb-3">
+                        <label for="editReason" class="form-label">调整原因 *</label>
+                        <input type="text" class="form-control" id="editReason" name="reason" maxlength="255"
+                               placeholder="请说明为什么手工调整库存，如：盘点差异、历史数据修正">
+                        <div class="form-text">手工调整会记入库存调整流水，报表与出入库记录不会变化。</div>
+                    </div>
                 </form>
             </div>
             <div class="modal-footer">
@@ -224,6 +230,7 @@ function editInventory(inventoryId) {
                 $('#editModelId').val(inventory.model_id);
                 $('#editTotalQuantity').val(inventory.total_quantity);
                 $('#editAvailableQuantity').val(inventory.available_quantity);
+                $('#editReason').val('');
                 // 打开模态框
                 $('#editInventoryModal').modal('show');
             } else {
@@ -240,8 +247,14 @@ function updateInventory() {
     const formData = {
         id: $('#editInventoryId').val(),
         total_quantity: $('#editTotalQuantity').val(),
-        available_quantity: $('#editAvailableQuantity').val()
+        available_quantity: $('#editAvailableQuantity').val(),
+        reason: $('#editReason').val().trim()
     };
+
+    if (!formData.reason) {
+        alert('请填写调整原因，便于后续对账追溯');
+        return;
+    }
 
     if (formData.total_quantity === '' || formData.total_quantity < 0) {
         alert('总数量必须大于等于0');

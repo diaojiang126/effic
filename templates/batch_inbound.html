@@ -151,11 +151,60 @@
         </div>
     </div>
 </div>
+
+<div class="modal fade" id="batchInboundPreviewModal" tabindex="-1" aria-labelledby="batchInboundPreviewTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header bg-success text-white">
+                <h5 class="modal-title" id="batchInboundPreviewTitle">
+                    <i class="fas fa-list-check"></i> 本次入库内容预览
+                </h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <div class="row mb-3">
+                    <div class="col-md-6 mb-2"><strong>入库编号：</strong><span id="previewInboundId">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>入库用途：</strong><span id="previewInboundPurpose">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>仓库位置：</strong><span id="previewInboundWarehouse">-</span></div>
+                    <div class="col-md-6 mb-2"><strong>入库时间：</strong><span id="previewInboundDate">-</span></div>
+                    <div class="col-md-12 mb-2"><strong>备注：</strong><span id="previewInboundNotes">-</span></div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered mb-0">
+                        <thead class="table-light">
+                            <tr>
+                                <th style="width: 60px;">序号</th>
+                                <th>设备型号</th>
+                                <th style="width: 120px;">入库数量</th>
+                            </tr>
+                        </thead>
+                        <tbody id="previewInboundItems"></tbody>
+                        <tfoot>
+                            <tr>
+                                <th colspan="2" class="text-end">合计</th>
+                                <th id="previewInboundTotal">0</th>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">
+                    <i class="fas fa-times"></i> 取消并返回修改
+                </button>
+                <button type="button" class="btn btn-success" id="confirmBatchInboundBtn">
+                    <i class="fas fa-check"></i> 确认提交
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
 <script>
 var warehouseLocations = [];
+var pendingInboundData = null;
 
 function generateInboundId() {
     const now = new Date();
@@ -297,31 +346,70 @@ function getSelectedDevices() {
     return selectedDevices;
 }
 
-document.getElementById('batchInboundForm').addEventListener('submit', function(e) {
-    e.preventDefault();
-    
-    const inboundId = document.getElementById('batchInboundId').value;
-    const purposeId = document.getElementById('batchPurposeSelect').value;
-    const inboundDate = document.getElementById('batchInboundDateTime').value;
-    const notes = document.getElementById('batchNotesInput').value.trim();
-    const warehouseLocationId = document.getElementById('batchWarehouseLocation').value;
+function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
 
-    const batchItems = getSelectedDevices();
-    
-    if (batchItems.length === 0) {
-        showAlert('请至少选择一种设备型号', 'warning');
-        return;
+function getModelDisplayName(modelId) {
+    const label = document.querySelector('label[for="device-' + modelId + '"]');
+    if (!label) {
+        return '设备ID: ' + modelId;
     }
-    
-    const formData = {
-        inbound_id: inboundId,
-        purpose_id: parseInt(purposeId),
-        inbound_date: inboundDate,
-        items: batchItems,
-        notes: notes,
-        warehouse_location_id: warehouseLocationId ? parseInt(warehouseLocationId) : null,
-    };
-    
+    const clone = label.cloneNode(true);
+    clone.querySelectorAll('small').forEach(el => el.remove());
+    const text = clone.textContent.replace(/\s+/g, ' ').trim();
+    clone.remove();
+    return text;
+}
+
+function getModelDescription(modelId) {
+    const label = document.querySelector('label[for="device-' + modelId + '"]');
+    const small = label ? label.querySelector('small') : null;
+    return small ? small.textContent.replace(/\s+/g, ' ').trim() : '';
+}
+
+function showInboundPreview(formData, batchItems) {
+    const purposeSelect = document.getElementById('batchPurposeSelect');
+    const purposeName = purposeSelect.selectedIndex >= 0 ? purposeSelect.options[purposeSelect.selectedIndex].textContent.trim() : '';
+    const warehouse = warehouseLocations.find(loc => String(loc.id) === String(formData.warehouse_location_id));
+
+    document.getElementById('previewInboundId').textContent = formData.inbound_id || '-';
+    document.getElementById('previewInboundPurpose').textContent = purposeName || '-';
+    document.getElementById('previewInboundWarehouse').textContent = warehouse ? warehouse.location_name : '未选择';
+    document.getElementById('previewInboundDate').textContent = (formData.inbound_date || '').replace('T', ' ') || '-';
+    document.getElementById('previewInboundNotes').textContent = formData.notes || '无';
+
+    const tbody = document.getElementById('previewInboundItems');
+    tbody.innerHTML = '';
+    let total = 0;
+    batchItems.forEach((item, index) => {
+        total += item.quantity;
+        const row = document.createElement('tr');
+        const description = getModelDescription(item.model_id);
+        row.innerHTML = `
+            <td>${index + 1}</td>
+            <td>${escapeHtml(getModelDisplayName(item.model_id))}${description ? '<br><small class="text-muted">' + escapeHtml(description) + '</small>' : ''}</td>
+            <td><span class="badge bg-success">${item.quantity}</span></td>
+        `;
+        tbody.appendChild(row);
+    });
+    document.getElementById('previewInboundTotal').textContent = total;
+
+    pendingInboundData = { formData: formData, items: batchItems };
+    const modalEl = document.getElementById('batchInboundPreviewModal');
+    let modal = bootstrap.Modal.getInstance(modalEl);
+    if (!modal) {
+        modal = new bootstrap.Modal(modalEl);
+    }
+    modal.show();
+}
+
+function submitBatchInbound(formData, batchItems) {
     fetch('/api/inbound/batch', {
         method: 'POST',
         headers: {
@@ -347,6 +435,49 @@ document.getElementById('batchInboundForm').addEventListener('submit', function(
         console.error('Error:', error);
         showAlert('批量入库失败', 'danger');
     });
+}
+
+document.getElementById('confirmBatchInboundBtn').addEventListener('click', function() {
+    if (!pendingInboundData) {
+        return;
+    }
+    const data = pendingInboundData;
+    pendingInboundData = null;
+
+    const modalEl = document.getElementById('batchInboundPreviewModal');
+    const modal = bootstrap.Modal.getInstance(modalEl);
+    if (modal) {
+        modal.hide();
+    }
+    submitBatchInbound(data.formData, data.items);
+});
+
+document.getElementById('batchInboundForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    
+    const inboundId = document.getElementById('batchInboundId').value;
+    const purposeId = document.getElementById('batchPurposeSelect').value;
+    const inboundDate = document.getElementById('batchInboundDateTime').value;
+    const notes = document.getElementById('batchNotesInput').value.trim();
+    const warehouseLocationId = document.getElementById('batchWarehouseLocation').value;
+
+    const batchItems = getSelectedDevices();
+    
+    if (batchItems.length === 0) {
+        showAlert('请至少选择一种设备型号', 'warning');
+        return;
+    }
+    
+    const formData = {
+        inbound_id: inboundId,
+        purpose_id: parseInt(purposeId),
+        inbound_date: inboundDate,
+        items: batchItems,
+        notes: notes,
+        warehouse_location_id: warehouseLocationId ? parseInt(warehouseLocationId) : null,
+    };
+    
+    showInboundPreview(formData, batchItems);
 });
 
 document.addEventListener('DOMContentLoaded', function() {

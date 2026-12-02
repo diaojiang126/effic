@@ -85,10 +85,10 @@ mysql -u root -p
 CREATE DATABASE device_inventory_system CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 -- 创建用户（请修改密码）
-CREATE USER 'ls'@'localhost' IDENTIFIED BY 'ls1213456';
+CREATE USER 'effic'@'localhost' IDENTIFIED BY 'YOUR_DB_PASSWORD';
 
 -- 授权
-GRANT ALL PRIVILEGES ON device_inventory_system.* TO 'ls'@'localhost';
+GRANT ALL PRIVILEGES ON device_inventory_system.* TO 'effic'@'localhost';
 FLUSH PRIVILEGES;
 
 -- 验证
@@ -239,8 +239,8 @@ pip show wfastcgi
 检查app.py中的数据库配置：
 ```python
 host='localhost'
-user='ls'
-password='ls1213456'
+user='YOUR_DB_USERNAME'
+password='YOUR_DB_PASSWORD_HERE'
 database='device_inventory_system'
 ```
 

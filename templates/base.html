@@ -251,7 +251,7 @@
                         </li>
 
                         <li class="nav-item dropdown">
-                            <a class="nav-link dropdown-toggle {% if request.endpoint in ['settings', 'categories', 'models', 'purposes', 'users', 'batch_import', 'warehouse_locations', 'stores', 'operators'] %}active{% endif %}" href="#" id="settingsDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">
+                            <a class="nav-link dropdown-toggle {% if request.endpoint in ['settings', 'categories', 'models', 'purposes', 'users', 'batch_import', 'warehouse_locations', 'stores'] %}active{% endif %}" href="#" id="settingsDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">
                                 <i class="fas fa-cog"></i> 设置
                             </a>
                             <ul class="dropdown-menu dropdown-menu-dark" aria-labelledby="settingsDropdown">
@@ -270,9 +270,6 @@
                                 </a></li>
                                 <li><a class="dropdown-item {% if request.endpoint == 'purposes' %}active{% endif %}" href="{{ url_for('purposes') }}">
                                     <i class="fas fa-list"></i> 出入库用途
-                                </a></li>
-                                <li><a class="dropdown-item {% if request.endpoint == 'operators' %}active{% endif %}" href="{{ url_for('operators') }}">
-                                    <i class="fas fa-users"></i> 操作人员
                                 </a></li>
                                 <li><hr class="dropdown-divider"></li>
                                 <li><a class="dropdown-item {% if request.endpoint == 'users' %}active{% endif %}" href="{{ url_for('users') }}">

@@ -68,8 +68,7 @@ db_config = {
 
 # 启动诊断
 print(f"[CONFIG] FLASK_ENV={os.environ.get('FLASK_ENV', 'not set')}")
-print(f"[CONFIG] DB_HOST={db_config['host']}, DB_USER={'(set)' if db_config['user'] else '(unset)'}, DB_DATABASE={db_config['database']}")
-print(f"[CONFIG] JWT密钥来源: {'ENV' if os.environ.get('JWT_SECRET_KEY') or os.environ.get('SECRET_KEY') else 'DEFAULT (请配置!)'}")
+print(f"[CONFIG] DB_HOST={db_config['host']}, DB_DATABASE={db_config['database']}")
 
 # ITS 验证码 OCR 依赖检测
 try:
@@ -136,6 +135,15 @@ def login_required(f):
             else:
                 flash('请先登录！', 'error')
                 return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+def admin_required(f):
+    """装饰器：仅系统管理员可执行（作废、库存调整等敏感操作）"""
+    @functools.wraps(f)
+    def decorated_function(*args, **kwargs):
+        if session.get('role') != 'admin':
+            return jsonify({'success': False, 'message': '仅管理员可执行该操作'}), 403
         return f(*args, **kwargs)
     return decorated_function
 
@@ -541,19 +549,6 @@ class DatabaseManager:
                 )
             """)
             
-            # 创建操作人员表（添加company_id）
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS operators (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    operator_name VARCHAR(100) NOT NULL,
-                    description TEXT,
-                    company_id INT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                    UNIQUE KEY unique_operator_company (operator_name, company_id)
-                )
-            """)
-            
             # 创建公司表
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS companies (
@@ -642,6 +637,24 @@ class DatabaseManager:
                     company_id INT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    FOREIGN KEY (model_id) REFERENCES device_models(id)
+                )
+            """)
+            
+            # 创建库存调整流水表（库存管理手工改数量时留痕，便于对账）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS stock_adjustments (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    inventory_id INT,
+                    model_id INT,
+                    company_id INT,
+                    before_total INT DEFAULT 0,
+                    after_total INT DEFAULT 0,
+                    before_available INT DEFAULT 0,
+                    after_available INT DEFAULT 0,
+                    reason VARCHAR(255),
+                    operator VARCHAR(100),
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY (model_id) REFERENCES device_models(id)
                 )
             """)
@@ -793,7 +806,6 @@ class DatabaseManager:
                 ("inbound_records", "company_id", "INT"),
                 ("outbound_records", "company_id", "INT"),
                 ("inventory", "company_id", "INT"),
-                ("operators", "company_id", "INT"),
                 ("stock_alerts", "company_id", "INT"),
                 ("users", "company_id", "INT"),
                 # ITS 工单系统集成
@@ -801,6 +813,15 @@ class DatabaseManager:
                 ("companies", "its_account", "VARCHAR(100)"),
                 ("companies", "its_password", "VARCHAR(255)"),
                 ("outbound_records", "work_order_number", "VARCHAR(100)"),
+                # 出入库记录作废（软删除 + 库存冲销），历史数据默认为正常
+                ("inbound_records", "status", "VARCHAR(20) DEFAULT '正常'"),
+                ("inbound_records", "void_reason", "VARCHAR(255)"),
+                ("inbound_records", "voided_by", "VARCHAR(100)"),
+                ("inbound_records", "voided_at", "DATETIME"),
+                ("outbound_records", "status", "VARCHAR(20) DEFAULT '正常'"),
+                ("outbound_records", "void_reason", "VARCHAR(255)"),
+                ("outbound_records", "voided_by", "VARCHAR(100)"),
+                ("outbound_records", "voided_at", "DATETIME"),
             ]
             
             for table, column, col_type in migrations:
@@ -841,7 +862,7 @@ class DatabaseManager:
                     tables_to_fix = [
                         'stores', 'device_categories', 'device_models', 'device_units',
                         'warehouse_locations', 'inventory', 'inbound_records', 'outbound_records',
-                        'inbound_types', 'outbound_purposes', 'operators', 'stock_alerts'
+                        'inbound_types', 'outbound_purposes', 'stock_alerts'
                     ]
                     for table in tables_to_fix:
                         try:
@@ -1885,7 +1906,7 @@ class DatabaseManager:
                         ir.notes
                     FROM inbound_records ir
                     JOIN device_models m ON ir.model_id = m.id
-                    WHERE ir.company_id = %s
+                    WHERE ir.company_id = %s AND IFNULL(ir.status, '正常') = '正常'
                     
                     UNION ALL
                     
@@ -1900,7 +1921,7 @@ class DatabaseManager:
                         ors.notes
                     FROM outbound_records ors
                     JOIN device_models m ON ors.model_id = m.id
-                    WHERE ors.company_id = %s
+                    WHERE ors.company_id = %s AND IFNULL(ors.status, '正常') = '正常'
                     
                     ORDER BY date DESC
                     LIMIT %s
@@ -1918,6 +1939,7 @@ class DatabaseManager:
                         ir.notes
                     FROM inbound_records ir
                     JOIN device_models m ON ir.model_id = m.id
+                    WHERE IFNULL(ir.status, '正常') = '正常'
                     
                     UNION ALL
                     
@@ -1932,6 +1954,7 @@ class DatabaseManager:
                         ors.notes
                     FROM outbound_records ors
                     JOIN device_models m ON ors.model_id = m.id
+                    WHERE IFNULL(ors.status, '正常') = '正常'
                     
                     ORDER BY date DESC
                     LIMIT %s
@@ -2345,6 +2368,160 @@ class DatabaseManager:
             except Exception as e:
                 print(f"关闭连接失败: {e}")
 
+    def void_records(self, record_type, record_id=None, biz_id=None, reason='', operator='', company_id=None):
+        """作废入库/出库记录：软作废并冲销库存，全部在同一事务内完成
+
+        record_type: inbound / outbound
+        record_id: 单条记录ID；biz_id: 单据号（用于整单作废批量记录）
+        """
+        if record_type not in ('inbound', 'outbound'):
+            return False, '记录类型不正确', 0
+        if not record_id and not biz_id:
+            return False, '请指定要作废的记录', 0
+        reason = (reason or '').strip()
+        if not reason:
+            return False, '请填写作废原因', 0
+
+        is_inbound = record_type == 'inbound'
+        table = 'inbound_records' if is_inbound else 'outbound_records'
+        biz_column = 'inbound_id' if is_inbound else 'outbound_id'
+        date_column = 'inbound_date' if is_inbound else 'outbound_date'
+        label = '入库' if is_inbound else '出库'
+
+        conn = None
+        cursor = None
+        try:
+            conn = self.get_connection()
+            if not conn:
+                return False, '数据库连接失败', 0
+            cursor = conn.cursor(pymysql.cursors.DictCursor)
+            conn.autocommit = False
+
+            conditions = ["IFNULL(status, '正常') = '正常'"]
+            params = []
+            if record_id:
+                conditions.append('id = %s')
+                params.append(int(record_id))
+            if biz_id:
+                conditions.append(f'{biz_column} = %s')
+                params.append(biz_id)
+            if company_id is None:
+                conditions.append('company_id IS NULL')
+            else:
+                conditions.append('company_id = %s')
+                params.append(company_id)
+
+            cursor.execute(
+                f"SELECT id, model_id, quantity, serial_number, unit_code FROM {table} "
+                f"WHERE {' AND '.join(conditions)}", tuple(params))
+            rows = cursor.fetchall()
+            if not rows:
+                conn.rollback()
+                return False, f'未找到可作废的{label}记录（可能已作废）', 0
+
+            model_ids = set()
+            for row in rows:
+                model_id = row.get('model_id')
+                quantity = int(row.get('quantity') or 0)
+                serial_number = (row.get('serial_number') or '').strip()
+                unit_code = (row.get('unit_code') or '').strip()
+
+                if company_id is None:
+                    cursor.execute(
+                        "SELECT id, total_quantity, available_quantity FROM inventory "
+                        "WHERE model_id = %s AND company_id IS NULL", (model_id,))
+                else:
+                    cursor.execute(
+                        "SELECT id, total_quantity, available_quantity FROM inventory "
+                        "WHERE model_id = %s AND company_id = %s", (model_id, company_id))
+                inventory_record = cursor.fetchone()
+                if not inventory_record:
+                    conn.rollback()
+                    return False, f'该型号没有库存记录，无法作废{label}记录', 0
+
+                total = int(inventory_record.get('total_quantity') or 0)
+                available = int(inventory_record.get('available_quantity') or 0)
+
+                if is_inbound:
+                    if available < quantity or total < quantity:
+                        conn.rollback()
+                        return False, (f'当前可用库存 {available} 小于待冲销数量 {quantity}，'
+                                       f'该批设备可能已出库，请先作废相关出库记录'), 0
+                    new_total = total - quantity
+                    new_available = available - quantity
+                else:
+                    new_total = total
+                    new_available = available + quantity
+
+                # 资产单元状态同步：出库作废恢复在库，入库作废移除在库资产
+                if serial_number and unit_code:
+                    if is_inbound:
+                        cursor.execute(
+                            "SELECT status FROM device_units WHERE model_id = %s "
+                            "AND serial_number = %s AND unit_code = %s",
+                            (model_id, serial_number, unit_code))
+                        unit = cursor.fetchone()
+                        if unit and unit.get('status') == '出库':
+                            conn.rollback()
+                            return False, f'资产编号 {unit_code} 已出库，请先作废对应的出库记录', 0
+                        cursor.execute(
+                            "DELETE FROM device_units WHERE model_id = %s AND serial_number = %s "
+                            "AND unit_code = %s AND status = '在库'",
+                            (model_id, serial_number, unit_code))
+                    else:
+                        cursor.execute(
+                            "UPDATE device_units SET status = '在库' WHERE model_id = %s "
+                            "AND serial_number = %s AND unit_code = %s",
+                            (model_id, serial_number, unit_code))
+
+                cursor.execute(
+                    "UPDATE inventory SET total_quantity = %s, available_quantity = %s WHERE id = %s",
+                    (new_total, new_available, inventory_record['id']))
+                model_ids.add(model_id)
+
+            ids = [row.get('id') for row in rows]
+            placeholders = ','.join(['%s'] * len(ids))
+            cursor.execute(
+                f"UPDATE {table} SET status = '已作废', void_reason = %s, voided_by = %s, "
+                f"voided_at = NOW() WHERE id IN ({placeholders})",
+                (reason[:255], (operator or '')[:100]) + tuple(ids))
+
+            # 刷新受影响型号的最近出入库日期，避免作废后仍显示已作废单据的日期
+            for model_id in model_ids:
+                if company_id is None:
+                    cursor.execute(
+                        f"UPDATE inventory SET "
+                        f"last_inbound_date = (SELECT MAX(inbound_date) FROM inbound_records "
+                        f"WHERE model_id = %s AND company_id IS NULL AND IFNULL(status, '正常') = '正常'), "
+                        f"last_outbound_date = (SELECT MAX(outbound_date) FROM outbound_records "
+                        f"WHERE model_id = %s AND company_id IS NULL AND IFNULL(status, '正常') = '正常') "
+                        f"WHERE model_id = %s AND company_id IS NULL",
+                        (model_id, model_id, model_id))
+                else:
+                    cursor.execute(
+                        f"UPDATE inventory SET "
+                        f"last_inbound_date = (SELECT MAX(inbound_date) FROM inbound_records "
+                        f"WHERE model_id = %s AND company_id = %s AND IFNULL(status, '正常') = '正常'), "
+                        f"last_outbound_date = (SELECT MAX(outbound_date) FROM outbound_records "
+                        f"WHERE model_id = %s AND company_id = %s AND IFNULL(status, '正常') = '正常') "
+                        f"WHERE model_id = %s AND company_id = %s",
+                        (model_id, company_id, model_id, company_id, model_id, company_id))
+
+            conn.commit()
+            action = '冲销' if is_inbound else '回补'
+            return True, f'已作废{len(rows)}条{label}记录，库存已同步{action}', len(rows)
+        except Exception as e:
+            print(f"作废{label}记录失败: {e}")
+            traceback.print_exc()
+            if conn:
+                conn.rollback()
+            return False, f'作废失败: {str(e)}', 0
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
+
     def get_inbound_records(self, company_id=None):
         """获取所有入库记录"""
         conn = None
@@ -2360,7 +2537,7 @@ class DatabaseManager:
             cursor = conn.cursor(pymysql.cursors.DictCursor)
             if company_id:
                 cursor.execute("""
-                    SELECT i.id, i.inbound_id, i.model_id, i.unit_id, i.quantity, i.inbound_date, i.operator, i.supplier, i.inbound_type_id, i.location, i.warehouse_location_id, i.store_id, i.start_use_date, i.notes, i.created_at, i.serial_number, i.unit_code,
+                    SELECT i.id, i.inbound_id, i.model_id, i.unit_id, i.quantity, i.inbound_date, i.operator, i.supplier, i.inbound_type_id, i.location, i.warehouse_location_id, i.store_id, i.start_use_date, i.notes, i.created_at, i.serial_number, i.unit_code, i.status, i.void_reason, i.voided_by, i.voided_at,
                            m.model_name, 
                            m.model_code, 
                            m.description, 
@@ -2381,7 +2558,7 @@ class DatabaseManager:
                 """, (company_id,))
             else:
                 cursor.execute("""
-                    SELECT i.id, i.inbound_id, i.model_id, i.unit_id, i.quantity, i.inbound_date, i.operator, i.supplier, i.inbound_type_id, i.location, i.warehouse_location_id, i.store_id, i.start_use_date, i.notes, i.created_at, i.serial_number, i.unit_code,
+                    SELECT i.id, i.inbound_id, i.model_id, i.unit_id, i.quantity, i.inbound_date, i.operator, i.supplier, i.inbound_type_id, i.location, i.warehouse_location_id, i.store_id, i.start_use_date, i.notes, i.created_at, i.serial_number, i.unit_code, i.status, i.void_reason, i.voided_by, i.voided_at,
                            m.model_name, 
                            m.model_code, 
                            m.description, 
@@ -2426,7 +2603,7 @@ class DatabaseManager:
             cursor = conn.cursor(pymysql.cursors.DictCursor)
             if company_id:
                 cursor.execute("""
-                    SELECT o.id, o.outbound_id, o.model_id, o.unit_id, o.quantity, o.outbound_date, o.operator, o.purpose_id, o.store_name as outbound_store_name, o.store_id, o.receiver, o.phone, o.location, o.warehouse_location_id, o.start_use_date, o.notes, o.created_at, o.serial_number, o.unit_code, o.work_order_number,
+                    SELECT o.id, o.outbound_id, o.model_id, o.unit_id, o.quantity, o.outbound_date, o.operator, o.purpose_id, o.store_name as outbound_store_name, o.store_id, o.receiver, o.phone, o.location, o.warehouse_location_id, o.start_use_date, o.notes, o.created_at, o.serial_number, o.unit_code, o.work_order_number, o.status, o.void_reason, o.voided_by, o.voided_at,
                            m.model_name,
                            m.model_code,
                            m.description,
@@ -2447,7 +2624,7 @@ class DatabaseManager:
                 """, (company_id,))
             else:
                 cursor.execute("""
-                    SELECT o.id, o.outbound_id, o.model_id, o.unit_id, o.quantity, o.outbound_date, o.operator, o.purpose_id, o.store_name as outbound_store_name, o.store_id, o.receiver, o.phone, o.location, o.warehouse_location_id, o.start_use_date, o.notes, o.created_at, o.serial_number, o.unit_code, o.work_order_number,
+                    SELECT o.id, o.outbound_id, o.model_id, o.unit_id, o.quantity, o.outbound_date, o.operator, o.purpose_id, o.store_name as outbound_store_name, o.store_id, o.receiver, o.phone, o.location, o.warehouse_location_id, o.start_use_date, o.notes, o.created_at, o.serial_number, o.unit_code, o.work_order_number, o.status, o.void_reason, o.voided_by, o.voided_at,
                            m.model_name,
                            m.model_code,
                            m.description,
@@ -2978,49 +3155,6 @@ class DatabaseManager:
             if conn:
                 conn.close()
     
-    # 操作人员管理方法
-    def get_all_operators(self, company_id=None):
-        """获取所有操作人员"""
-        try:
-            cursor = self.connection.cursor(pymysql.cursors.DictCursor)
-            if company_id:
-                cursor.execute("SELECT * FROM operators WHERE company_id = %s ORDER BY operator_name", (company_id,))
-            else:
-                cursor.execute("SELECT * FROM operators ORDER BY operator_name")
-            operators = cursor.fetchall()
-            cursor.close()
-            return operators
-        except Exception as e:
-            print(f"获取操作人员失败: {e}")
-            return []
-    
-    def add_operator(self, operator_name, description='', company_id=None):
-        """添加操作人员"""
-        try:
-            cursor = self.connection.cursor()
-            cursor.execute("""
-                INSERT INTO operators (operator_name, description, company_id)
-                VALUES (%s, %s, %s)
-            """, (operator_name, description, company_id))
-            self.connection.commit()
-            cursor.close()
-            return True
-        except Exception as e:
-            print(f"添加操作人员失败: {e}")
-            return False
-    
-    def delete_operator(self, operator_id):
-        """删除操作人员"""
-        try:
-            cursor = self.connection.cursor()
-            cursor.execute("DELETE FROM operators WHERE id = %s", (operator_id,))
-            self.connection.commit()
-            cursor.close()
-            return True
-        except Exception as e:
-            print(f"删除操作人员失败: {e}")
-            return False
-    
     # 用户管理方法
     def add_user(self, username, password, role='user'):
         """添加用户"""
@@ -3509,15 +3643,24 @@ class DatabaseManager:
                 cursor.close()
             return None
     
-    def update_inventory(self, inventory_id, total_quantity=None, available_quantity=None):
-        """更新库存信息"""
+    def update_inventory(self, inventory_id, total_quantity=None, available_quantity=None, reason='', operator=''):
+        """更新库存信息，并记录库存调整流水（便于对账与追溯）"""
         conn = None
         cursor = None
         try:
             conn = self.get_connection()
             if not conn:
                 return False
-            cursor = conn.cursor()
+            cursor = conn.cursor(pymysql.cursors.DictCursor)
+            cursor.execute(
+                "SELECT model_id, company_id, total_quantity, available_quantity FROM inventory WHERE id = %s",
+                (inventory_id,))
+            before = cursor.fetchone()
+            if not before:
+                cursor.close()
+                conn.close()
+                return False
+
             updates = []
             params = []
             
@@ -3537,6 +3680,22 @@ class DatabaseManager:
             query = f"UPDATE inventory SET {', '.join(updates)} WHERE id = %s"
             
             cursor.execute(query, tuple(params))
+
+            # 数量发生变化时写入调整流水，保留"谁在什么时候改成了多少、为什么"
+            before_total = int(before.get('total_quantity') or 0)
+            before_available = int(before.get('available_quantity') or 0)
+            after_total = int(total_quantity) if total_quantity is not None else before_total
+            after_available = int(available_quantity) if available_quantity is not None else before_available
+            if after_total != before_total or after_available != before_available:
+                cursor.execute("""
+                    INSERT INTO stock_adjustments
+                        (inventory_id, model_id, company_id, before_total, after_total,
+                         before_available, after_available, reason, operator)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """, (inventory_id, before.get('model_id'), before.get('company_id'),
+                      before_total, after_total, before_available, after_available,
+                      (reason or '').strip()[:255] or '库存管理手工调整', (operator or '')[:100]))
+
             conn.commit()
             cursor.close()
             conn.close()
@@ -3814,10 +3973,10 @@ class DatabaseManager:
             cursor = conn.cursor()
             
             if company_id:
-                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM inbound_records WHERE company_id = %s", (company_id,))
+                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM inbound_records WHERE company_id = %s AND IFNULL(status, '正常') = '正常'", (company_id,))
                 inbound_count = cursor.fetchone()[0]
                 
-                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM outbound_records WHERE company_id = %s", (company_id,))
+                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM outbound_records WHERE company_id = %s AND IFNULL(status, '正常') = '正常'", (company_id,))
                 outbound_count = cursor.fetchone()[0]
 
                 cursor.execute("SELECT COUNT(*) FROM device_models WHERE company_id = %s", (company_id,))
@@ -3835,10 +3994,10 @@ class DatabaseManager:
                 cursor.execute("SELECT COUNT(*) FROM stores WHERE company_id = %s", (company_id,))
                 store_count = cursor.fetchone()[0]
             else:
-                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM inbound_records")
+                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM inbound_records WHERE IFNULL(status, '正常') = '正常'")
                 inbound_count = cursor.fetchone()[0]
                 
-                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM outbound_records")
+                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM outbound_records WHERE IFNULL(status, '正常') = '正常'")
                 outbound_count = cursor.fetchone()[0]
 
                 cursor.execute("SELECT COUNT(*) FROM device_models")
@@ -3948,6 +4107,7 @@ class DatabaseManager:
                     SELECT COALESCE(SUM(quantity), 0) AS quantity, COUNT(*) AS records
                     FROM {table}
                     WHERE {date_column} >= {today_start} AND {date_column} < {today_end}
+                    AND IFNULL(status, '正常') = '正常'
                     {company_filter}
                 """, company_params)
                 row = cursor.fetchone() or {}
@@ -3965,6 +4125,7 @@ class DatabaseManager:
                     SELECT DATE({date_column}) AS stat_date, COALESCE(SUM(quantity), 0) AS quantity
                     FROM {table}
                     WHERE {date_column} >= %s AND {date_column} < {today_end}
+                    AND IFNULL(status, '正常') = '正常'
                     {company_filter}
                     GROUP BY DATE({date_column})
                 """, (start_date,) + company_params)
@@ -4001,6 +4162,7 @@ class DatabaseManager:
                     LEFT JOIN device_models m ON r.model_id = m.id
                     LEFT JOIN device_categories c ON m.category_id = c.id
                     WHERE r.{date_column} >= {today_start} AND r.{date_column} < {today_end}
+                    AND IFNULL(r.status, '正常') = '正常'
                     {"AND r.company_id = %s" if company_id else ""}
                     GROUP BY category_name
                 """, company_params)
@@ -4131,6 +4293,7 @@ class DatabaseManager:
                     LEFT JOIN stores s ON r.store_id = s.id
                     LEFT JOIN warehouse_locations wl ON r.warehouse_location_id = wl.id
                     WHERE r.inbound_date >= %s AND r.inbound_date < DATE_ADD(%s, INTERVAL 1 DAY)
+                    AND IFNULL(r.status, '正常') = '正常'
                     {company_filter}
                 """, (start, end) + company_params)
                 results.extend(cursor.fetchall())
@@ -4155,6 +4318,7 @@ class DatabaseManager:
                     LEFT JOIN stores s ON r.store_id = s.id
                     LEFT JOIN warehouse_locations wl ON r.warehouse_location_id = wl.id
                     WHERE r.outbound_date >= %s AND r.outbound_date < DATE_ADD(%s, INTERVAL 1 DAY)
+                    AND IFNULL(r.status, '正常') = '正常'
                     {company_filter}
                 """, (start, end) + company_params)
                 results.extend(cursor.fetchall())
@@ -4240,6 +4404,7 @@ class DatabaseManager:
                     SELECT COALESCE(SUM(quantity), 0) AS quantity, COUNT(*) AS records
                     FROM {table}
                     WHERE {date_column} >= %s AND {date_column} < DATE_ADD(%s, INTERVAL 1 DAY)
+                    AND IFNULL(status, '正常') = '正常'
                     {company_filter}
                 """, (start, end) + company_params)
                 row = cursor.fetchone() or {}
@@ -4251,6 +4416,7 @@ class DatabaseManager:
                            COUNT(*) AS records
                     FROM {table}
                     WHERE {date_column} >= %s AND {date_column} < DATE_ADD(%s, INTERVAL 1 DAY)
+                    AND IFNULL(status, '正常') = '正常'
                     {company_filter}
                     GROUP BY DATE({date_column})
                 """, (start, end) + company_params)
@@ -4270,6 +4436,7 @@ class DatabaseManager:
                     LEFT JOIN device_models m ON r.model_id = m.id
                     LEFT JOIN device_categories c ON m.category_id = c.id
                     WHERE r.{date_column} >= %s AND r.{date_column} < DATE_ADD(%s, INTERVAL 1 DAY)
+                    AND IFNULL(r.status, '正常') = '正常'
                     {"AND r.company_id = %s" if company_id else ""}
                     GROUP BY category_name
                 """, (start, end) + company_params)
@@ -5246,6 +5413,36 @@ def api_inventory_stock():
     company_id = get_current_company_id(for_query=True)
     return jsonify(db_manager.get_model_stock(company_id))
 
+@app.route('/api/records/void', methods=['POST'])
+@require_auth
+@admin_required
+def api_void_records():
+    """作废入库/出库记录：软作废并冲销库存，报表不再统计"""
+    data = request.get_json(silent=True) or {}
+    record_type = (data.get('type') or '').lower()
+    record_id = data.get('id')
+    biz_id = (data.get('biz_id') or '').strip()
+    reason = (data.get('reason') or '').strip()
+
+    if record_type not in ('inbound', 'outbound'):
+        return jsonify({'success': False, 'message': '记录类型不正确'}), 400
+    if not record_id and not biz_id:
+        return jsonify({'success': False, 'message': '请指定要作废的记录'}), 400
+    if not reason:
+        return jsonify({'success': False, 'message': '请填写作废原因'}), 400
+
+    success, message, count = db_manager.void_records(
+        record_type,
+        record_id=int(record_id) if record_id else None,
+        biz_id=biz_id or None,
+        reason=reason,
+        operator=session.get('username', '未知用户'),
+        company_id=get_current_company_id()
+    )
+    if success:
+        return jsonify({'success': True, 'message': message, 'count': count})
+    return jsonify({'success': False, 'message': message}), 400
+
 @app.route('/api/inventory', methods=['GET', 'POST', 'PUT', 'DELETE'])
 @app.route('/api/inventory/<int:inventory_id>', methods=['GET'])
 @require_auth
@@ -5293,12 +5490,16 @@ def api_inventory(inventory_id=None):
         inventory_id = data.get('id')
         total_quantity = data.get('total_quantity')
         available_quantity = data.get('available_quantity')
+        reason = (data.get('reason') or '').strip()
         
         if not inventory_id:
             db_manager.close()
             return jsonify({'error': '库存ID不能为空'}), 400
         
-        success = db_manager.update_inventory(int(inventory_id), total_quantity, available_quantity)
+        success = db_manager.update_inventory(
+            int(inventory_id), total_quantity, available_quantity,
+            reason=reason, operator=session.get('username', '未知用户')
+        )
         db_manager.close()
         
         if success:
@@ -5455,54 +5656,6 @@ def api_check_alerts():
         print(f"检查库存告警错误: {e}")
         return jsonify({'success': False, 'message': f'服务器内部错误: {str(e)}'})
 
-@app.route('/api/operators', methods=['GET', 'POST', 'DELETE'])
-@require_auth
-def api_operators():
-    """操作人员管理API"""
-    if not db_manager.connect():
-        return jsonify([])
-    
-    query_company_id = get_current_company_id(for_query=True)
-    
-    if request.method == 'GET':
-        # 获取所有操作人员
-        operators = db_manager.get_all_operators(query_company_id)
-        db_manager.close()
-        return jsonify(operators)
-    
-    elif request.method == 'POST':
-        # 添加操作人员
-        data = request.get_json()
-        operator_name = data.get('operator_name', '').strip()
-        description = data.get('description', '').strip()
-        
-        if not operator_name:
-            db_manager.close()
-            return jsonify({'success': False, 'message': '操作人员姓名不能为空'})
-        
-        success = db_manager.add_operator(operator_name, description, company_id)
-        db_manager.close()
-        
-        if success:
-            return jsonify({'success': True, 'message': '操作人员添加成功'})
-        else:
-            return jsonify({'success': False, 'message': '操作人员添加失败'})
-    
-    elif request.method == 'DELETE':
-        # 删除操作人员
-        operator_id = request.args.get('id')
-        if not operator_id:
-            db_manager.close()
-            return jsonify({'success': False, 'message': '操作人员ID不能为空'})
-        
-        success = db_manager.delete_operator(int(operator_id))
-        db_manager.close()
-        
-        if success:
-            return jsonify({'success': True, 'message': '操作人员删除成功'})
-        else:
-            return jsonify({'success': False, 'message': '操作人员删除失败'})
-
 @app.route('/api/inbound', methods=['GET', 'POST'])
 @app.route('/api/inbound/purpose', methods=['GET', 'POST', 'DELETE'])
 @app.route('/api/inbound/batch', methods=['POST'])
@@ -5563,7 +5716,6 @@ def api_inbound():
         records = db_manager.get_inbound_records(query_company_id)
         purposes = db_manager.get_inbound_purposes(query_company_id)
         models = db_manager.get_all_models(query_company_id)
-        operators = db_manager.get_all_operators(query_company_id)
         db_manager.close()
         return jsonify(records)
     
@@ -5741,7 +5893,6 @@ def api_outbound():
         records = db_manager.get_outbound_records(query_company_id)
         purposes = db_manager.get_outbound_purposes(query_company_id)
         models = db_manager.get_all_models(query_company_id)
-        operators = db_manager.get_all_operators(query_company_id)
         db_manager.close()
         return jsonify(records)
 
@@ -6326,14 +6477,13 @@ def inbound():
     query_company_id = get_current_company_id(for_query=True)
     if not db_manager.connect():
         flash('数据库连接失败', 'error')
-        return render_template('inbound.html', records=[], purposes=[], models=[], operators=[])
+        return render_template('inbound.html', records=[], purposes=[], models=[])
     
     records = db_manager.get_inbound_records(query_company_id)
     purposes = db_manager.get_inbound_purposes(query_company_id)
     models = db_manager.get_all_models(query_company_id)
-    operators = db_manager.get_all_operators(query_company_id)
     db_manager.close()
-    return render_template('inbound.html', records=records, purposes=purposes, models=models, operators=operators)
+    return render_template('inbound.html', records=records, purposes=purposes, models=models)
 
 @app.route('/outbound')
 @login_required
@@ -6342,14 +6492,13 @@ def outbound():
     query_company_id = get_current_company_id(for_query=True)
     if not db_manager.connect():
         flash('数据库连接失败', 'error')
-        return render_template('outbound.html', records=[], purposes=[], models=[], operators=[])
+        return render_template('outbound.html', records=[], purposes=[], models=[])
     
     records = db_manager.get_outbound_records(query_company_id)
     purposes = db_manager.get_outbound_purposes(query_company_id)
     models = db_manager.get_all_models(query_company_id)
-    operators = db_manager.get_all_operators(query_company_id)
     db_manager.close()
-    return render_template('outbound.html', records=records, purposes=purposes, models=models, operators=operators)
+    return render_template('outbound.html', records=records, purposes=purposes, models=models)
 
 @app.route('/purposes')
 @login_required
@@ -6364,19 +6513,6 @@ def purposes():
     outbound_purposes = db_manager.get_outbound_purposes(query_company_id)
     db_manager.close()
     return render_template('purposes.html', inbound_purposes=inbound_purposes, outbound_purposes=outbound_purposes)
-
-@app.route('/operators')
-@login_required
-def operators():
-    """操作人员管理页面"""
-    query_company_id = get_current_company_id(for_query=True)
-    if not db_manager.connect():
-        flash('数据库连接失败', 'error')
-        return render_template('operators.html', operators=[])
-    
-    operators = db_manager.get_all_operators(query_company_id)
-    db_manager.close()
-    return render_template('operators.html', operators=operators)
 
 @app.route('/warehouse_locations')
 @login_required

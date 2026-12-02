@@ -216,11 +216,13 @@
                         <th>出库用途</th>
                         <th>工单编号</th>
                         <th>备注</th>
+                        <th>状态</th>
+                        <th>操作</th>
                     </tr>
                 </thead>
                 <tbody id="outboundTableBody">
                     {% for record in records %}
-                    <tr>
+                    <tr{% if record.status == '已作废' %} class="text-muted"{% endif %}>
                         <td>{{ record.formatted_created_at if record.formatted_created_at else '' }}</td>
                         <td>{{ record.category_name }} - {{ record.model_name }} ({{ record.model_code }}){% if record.description %} - {{ record.description }}{% endif %}</td>
                         <td>{{ record.serial_number or '' }}</td>
@@ -232,6 +234,23 @@
                         <td>{{ record.purpose_name }}</td>
                         <td>{{ record.work_order_number or '' }}</td>
                         <td>{{ record.notes or '' }}</td>
+                        <td>
+                            {% if record.status == '已作废' %}
+                            <span class="badge bg-secondary" title="{{ record.void_reason or '' }}">已作废</span>
+                            {% else %}
+                            <span class="badge bg-light text-dark">正常</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if session.get('role') == 'admin' and record.status != '已作废' %}
+                            <button class="btn btn-sm btn-outline-danger"
+                                    onclick="voidOutbound({{ record.id }}, '{{ record.outbound_id }}')">
+                                <i class="fas fa-ban"></i> 作废
+                            </button>
+                            {% else %}
+                            -
+                            {% endif %}
+                        </td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -243,6 +262,7 @@
 
 {% block scripts %}
 <script>
+var IS_ADMIN = {{ 'true' if session.get('role') == 'admin' else 'false' }};
 var searchTimeout = null;
 var currentStock = 0;
 
@@ -633,7 +653,7 @@ document.getElementById('manualEntryBtn').addEventListener('click', function() {
 
 // ==================== ITS 工单查询结束 ====================
 
-function refreshOutbound() {
+function refreshOutbound(silent) {
     fetch('/api/outbound')
         .then(response => response.json())
         .then(records => {
@@ -643,6 +663,10 @@ function refreshOutbound() {
                 
                 records.forEach(record => {
                     const row = document.createElement('tr');
+                    const isVoided = record.status === '已作废';
+                    if (isVoided) {
+                        row.className = 'text-muted';
+                    }
                     row.innerHTML = `
                         <td>${record.formatted_created_at || ''}</td>
                         <td>${record.category_name} - ${record.model_name} (${record.model_code})${record.description ? ' - ' + record.description : ''}</td>
@@ -655,16 +679,66 @@ function refreshOutbound() {
                         <td>${record.purpose_name}</td>
                         <td>${record.work_order_number || ''}</td>
                         <td>${record.notes || ''}</td>
+                        <td>${isVoided
+                            ? '<span class="badge bg-secondary" title="' + (record.void_reason || '') + '">已作废</span>'
+                            : '<span class="badge bg-light text-dark">正常</span>'}</td>
+                        <td>${(!isVoided && IS_ADMIN)
+                            ? '<button class="btn btn-sm btn-outline-danger" onclick="voidOutbound(' + record.id + ', \'' + record.outbound_id + '\')"><i class="fas fa-ban"></i> 作废</button>'
+                            : '-'}</td>
                     `;
                     tbody.appendChild(row);
                 });
             }
-            showAlert('数据已刷新', 'success');
+            if (!silent) {
+                showAlert('数据已刷新', 'success');
+            }
         })
         .catch(error => {
             console.error('Error:', error);
             showAlert('刷新失败', 'danger');
         });
+}
+
+// 作废出库记录：批量单据（OUT 开头编号）整单作废，手填单号按单条作废
+function voidOutbound(recordId, outboundId) {
+    const isBatch = /^OUT/i.test(outboundId || '');
+    const tip = isBatch
+        ? '该记录属于批量出库单 ' + outboundId + '，将整单作废其中所有记录。\n作废后库存会自动回补，报表不再统计。\n\n请填写作废原因：'
+        : '确定作废这条出库记录吗？\n作废后库存会自动回补，报表不再统计。\n\n请填写作废原因：';
+    const reason = prompt(tip);
+    if (reason === null) {
+        return;
+    }
+    if (!reason.trim()) {
+        alert('作废原因不能为空');
+        return;
+    }
+
+    const payload = { type: 'outbound', reason: reason.trim() };
+    if (isBatch) {
+        payload.biz_id = outboundId;
+    } else {
+        payload.id = recordId;
+    }
+
+    fetch('/api/records/void', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    })
+    .then(response => response.json())
+    .then(data => {
+        if (data.success) {
+            showAlert(data.message || '作废成功', 'success');
+            refreshOutbound(true);
+        } else {
+            showAlert(data.message || '作废失败', 'danger');
+        }
+    })
+    .catch(error => {
+        console.error('Error:', error);
+        showAlert('作废失败，请重试', 'danger');
+    });
 }
 
 document.getElementById('outboundForm').addEventListener('submit', function(e) {

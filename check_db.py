@@ -1,14 +1,15 @@
-﻿import pymysql
+﻿import os
+import pymysql
 from datetime import datetime
 
 print(f"[{datetime.now()}] 重新测试数据库连接...")
 
 config = {
-    'host': 'localhost',
-    'port': 3306,
-    'user': 'ls',
-    'password': 'ls1213456',
-    'database': 'device_inventory_system',
+    'host': os.environ.get('DB_HOST', 'localhost'),
+    'port': int(os.environ.get('DB_PORT', 3306)),
+    'user': os.environ.get('DB_USER', ''),
+    'password': os.environ.get('DB_PASSWORD', ''),
+    'database': os.environ.get('DB_DATABASE', 'device_inventory_system'),
     'charset': 'utf8mb4'
 }
 
